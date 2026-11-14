@@ -266,7 +266,7 @@ static struct FolderCache *find_folder(struct PakModule *mod, const char *storag
 
 /* Resolves a PakFileHandle to its PTP object handle, then to the cached
  * PTPObject (one GetObjectInfo on first touch, cached by ptp_object_want). */
-static PTPObject *resolve_handle(struct PakModule *mod, struct PakFileHandle *file) {
+static PTPObject *resolve_handle(struct PakModule *mod, struct PakObjectHandle *file) {
 	PTPParams *params = &mod->priv->camera->pl->params;
 	struct FolderCache *fc;
 	PTPObject *ob = NULL;
@@ -335,7 +335,7 @@ static int scan_folder(struct PakModule *mod, struct FolderCache *fc, int job) {
 	fc->n_handles = n_files;
 
 	if (fc->path[0])
-		pak_rt_add_folder_info(mod, fc->storage_name, fc->path, fc->n_handles, PAK_DEFAULT);
+		pak_rt_add_folder_info(mod, &(struct PakObjectHandle){.storage_name = fc->storage_name, .path = fc->path}, fc->n_handles, PAK_DEFAULT);
 
 	/* Recurse into subfolders; their names are already in the cache. */
 	for (i = 0; i < children.len; i++) {
@@ -419,9 +419,9 @@ static int scan_gallery(struct PakModule *mod, int job) {
 				n_files += priv->folders[j].n_handles;
 
 		struct PakStorageInfo si = {};
-		si.n_files_total = n_files;
+		si.n_files_root = n_files;
 		si.sorted_by = PAK_DEFAULT;
-		si.is_live = 0;
+		si.type = PAK_LIVE_QUEUE;
 		f = gp_fs_funcs(camera->fs);
 		if (f && f->storage_info_func &&
 		    f->storage_info_func(camera->fs, &sinfos, &nsinfos, camera, priv->context) == GP_OK &&
@@ -449,7 +449,7 @@ static int on_switch_screen(struct PakModule *mod, int old_screen, int new_scree
 
 /* ============================== file requests ============================== */
 
-static int build_metadata(struct PakModule *mod, struct PakFileHandle *file,
+static int build_metadata(struct PakModule *mod, struct PakObjectHandle *file,
 			  struct PakFileMetadata *md) {
 	PTPObject *ob = resolve_handle(mod, file);
 
@@ -464,7 +464,7 @@ static int build_metadata(struct PakModule *mod, struct PakFileHandle *file,
 	return GP_OK;
 }
 
-static int on_request_file_metadata(struct PakModule *mod, int job, struct PakFileHandle *file) {
+static int on_request_file_metadata(struct PakModule *mod, int job, struct PakObjectHandle *file) {
 	struct PakFileMetadata md;
 
 	(void)job;
@@ -475,7 +475,7 @@ static int on_request_file_metadata(struct PakModule *mod, int job, struct PakFi
 
 /* Resolves the handle to a gp folder path + filename and runs the camlib's
  * get_file_func (self-warms cold folders internally via ptp_list_folder). */
-static int get_file_via_fs(struct PakModule *mod, struct PakFileHandle *file,
+static int get_file_via_fs(struct PakModule *mod, struct PakObjectHandle *file,
 			   CameraFileType type, CameraFile *cf) {
 	struct ModulePriv *priv = mod->priv;
 	CameraFilesystemFuncs *f;
@@ -498,7 +498,7 @@ static int get_file_via_fs(struct PakModule *mod, struct PakFileHandle *file,
 				cf, priv->camera, priv->context);
 }
 
-static int on_request_file_thumbnail(struct PakModule *mod, int job, struct PakFileHandle *file) {
+static int on_request_file_thumbnail(struct PakModule *mod, int job, struct PakObjectHandle *file) {
 	struct ModulePriv *priv = mod->priv;
 	CameraFile *cf = NULL;
 	const char *data;
@@ -522,7 +522,7 @@ static int on_request_file_thumbnail(struct PakModule *mod, int job, struct PakF
 	return 0;
 }
 
-static int on_request_file_contents(struct PakModule *mod, int job, struct PakFileHandle *file) {
+static int on_request_file_contents(struct PakModule *mod, int job, struct PakObjectHandle *file) {
 	struct ModulePriv *priv = mod->priv;
 	CameraFile *cf = NULL;
 	const char *data;
@@ -585,7 +585,7 @@ int get_module(struct PakModule *mod) {
 	mod->on_switch_screen = on_switch_screen;
 	mod->on_request_file_contents = on_request_file_contents;
 	mod->on_request_file_thumbnail = on_request_file_thumbnail;
-	mod->on_request_file_metadata = on_request_file_metadata;
+	mod->on_request_object_info = on_request_file_metadata;
 	mod->on_custom_command = on_custom_command;
 	mod->on_widget_updated = on_prop_changed;
 	mod->on_run_test = on_run_test;
