@@ -37,6 +37,10 @@
 /* Resolve at most this many files per folder during the gallery walk. */
 #define MAX_FOLDER_FILES 512
 
+/* Bound frames handed to the runtime. The camlib may allocate before this
+ * check, so this is not a transport-level allocation limit. */
+#define MAX_LIVEVIEW_FRAME (16u * 1024u * 1024u)
+
 void gp_port_set_path(GPPort *port, const char *path);
 void gp_set_module(struct PakModule *mod);
 CameraFilesystemFuncs *gp_fs_funcs(CameraFilesystem *fs);
@@ -71,6 +75,7 @@ struct FolderCache {
 struct ModulePriv {
 	GPContext *context;
 	Camera *camera;
+	int screen;
 	struct FolderCache *folders;
 	int n_folders;
 };
@@ -87,6 +92,7 @@ static void drop_camera(struct PakModule *mod) {
 	if (!camera)
 		return;
 	priv->camera = NULL;
+	priv->screen = PAK_SCREEN_NONE;
 	/* camera_exit closes the PTP session + PTPIP sockets and frees
 	 * camera->pl (incl. params). */
 	if (camera->functions && camera->functions->exit)
@@ -107,7 +113,14 @@ static Camera *alloc_camera(struct PakModule *mod) {
 static int init(struct PakModule *mod) {
 	gp_set_module(mod);
 	mod->priv = calloc(sizeof(struct ModulePriv), 1);
+	if (!mod->priv)
+		return GP_ERROR_NO_MEMORY;
 	mod->priv->context = calloc(sizeof(struct _GPContext), 1);
+	if (!mod->priv->context) {
+		free(mod->priv);
+		mod->priv = NULL;
+		return GP_ERROR_NO_MEMORY;
+	}
 	mod->priv->context->mod = mod;
 
 	pak_debug_log(mod, "ptp2-gphoto module init");
@@ -264,7 +277,7 @@ static struct FolderCache *find_folder(struct PakModule *mod, const char *storag
 	return NULL;
 }
 
-/* Resolves a PakFileHandle to its PTP object handle, then to the cached
+/* Resolves a PakObjectHandle to its PTP object handle, then to the cached
  * PTPObject (one GetObjectInfo on first touch, cached by ptp_object_want). */
 static PTPObject *resolve_handle(struct PakModule *mod, struct PakObjectHandle *file) {
 	PTPParams *params = &mod->priv->camera->pl->params;
@@ -441,9 +454,19 @@ static int scan_gallery(struct PakModule *mod, int job) {
 }
 
 static int on_switch_screen(struct PakModule *mod, int old_screen, int new_screen, int job) {
-	(void)old_screen;
-	if (new_screen == PAK_SCREEN_FILE_GALLERY)
-		return scan_gallery(mod, job);
+	struct ModulePriv *priv = mod->priv;
+	int rc;
+	if (!priv || !priv->camera || old_screen != priv->screen)
+		return GP_ERROR_BAD_PARAMETERS;
+	/* This adapter does not yet implement the camlib's live-view teardown.
+	 * Never claim a screen transition stopped it. */
+	if (old_screen == PAK_SCREEN_LIVEVIEW && new_screen != old_screen)
+		return GP_ERROR_NOT_SUPPORTED;
+	if (new_screen == PAK_SCREEN_FILE_GALLERY) {
+		rc = scan_gallery(mod, job);
+		if (rc != GP_OK) return rc;
+	}
+	priv->screen = new_screen;
 	return 0;
 }
 
@@ -466,6 +489,8 @@ static int build_metadata(struct PakModule *mod, struct PakObjectHandle *file,
 
 static int on_request_file_metadata(struct PakModule *mod, int job, struct PakObjectHandle *file) {
 	struct PakFileMetadata md;
+	if (!mod->priv || mod->priv->screen == PAK_SCREEN_LIVEVIEW)
+		return GP_ERROR_NOT_SUPPORTED;
 
 	(void)job;
 	if (build_metadata(mod, file, &md) != GP_OK)
@@ -504,6 +529,8 @@ static int on_request_file_thumbnail(struct PakModule *mod, int job, struct PakO
 	const char *data;
 	unsigned long int size;
 	int rc;
+	if (!priv || priv->screen == PAK_SCREEN_LIVEVIEW)
+		return GP_ERROR_NOT_SUPPORTED;
 
 	priv->context->job = job;
 	gp_file_new(&cf);
@@ -528,6 +555,8 @@ static int on_request_file_contents(struct PakModule *mod, int job, struct PakOb
 	const char *data;
 	unsigned long int size;
 	int rc;
+	if (!priv || priv->screen == PAK_SCREEN_LIVEVIEW)
+		return GP_ERROR_NOT_SUPPORTED;
 
 	priv->context->job = job;
 	gp_file_new(&cf);
@@ -541,6 +570,36 @@ static int on_request_file_contents(struct PakModule *mod, int job, struct PakOb
 	}
 	gp_file_free(cf);
 	return 0;
+}
+
+/* CameraFile owns the preview until the runtime has consumed the callback.
+ * Unlike GP_FILE_TYPE_PREVIEW above, this captures the camera's live view. */
+static int on_request_liveview_frame(struct PakModule *mod, int job, struct PakObjectHandle *file) {
+	struct ModulePriv *priv = mod->priv;
+	CameraFile *cf = NULL;
+	const char *data = NULL;
+	unsigned long size = 0;
+	int rc;
+
+	if (!priv || !priv->camera || !file || priv->screen != PAK_SCREEN_LIVEVIEW)
+		return GP_ERROR_BAD_PARAMETERS;
+	if (!priv->camera->functions || !priv->camera->functions->capture_preview)
+		return GP_ERROR_NOT_SUPPORTED;
+	priv->context->job = job;
+	rc = gp_file_new(&cf);
+	if (rc != GP_OK)
+		return rc;
+	rc = priv->camera->functions->capture_preview(priv->camera, cf, priv->context);
+	if (rc == GP_OK)
+		rc = gp_file_get_data_and_size(cf, &data, &size);
+	if (rc == GP_OK) {
+		if (!data || !size || size > MAX_LIVEVIEW_FRAME)
+			rc = GP_ERROR;
+		else
+			rc = pak_rt_add_file_contents(mod, file, (void *)data, (unsigned int)size, 0, size);
+	}
+	gp_file_free(cf);
+	return rc;
 }
 
 
@@ -586,6 +645,7 @@ int get_module(struct PakModule *mod) {
 	mod->on_request_file_contents = on_request_file_contents;
 	mod->on_request_file_thumbnail = on_request_file_thumbnail;
 	mod->on_request_object_info = on_request_file_metadata;
+	mod->on_request_liveview_frame = on_request_liveview_frame;
 	mod->on_custom_command = on_custom_command;
 	mod->on_widget_updated = on_prop_changed;
 	mod->on_run_test = on_run_test;
